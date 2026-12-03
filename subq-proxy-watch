@@ -1,0 +1,31 @@
+#!/bin/sh
+# Keep the local SubQ proxy (127.0.0.1:8093) alive across crashes and reboots.
+# Started from sway config; single instance via flock; log capped at ~2MB.
+
+LOG="$HOME/.cache/subq-proxy.log"
+LOCK="$HOME/.cache/subq-proxy-watch.lock"
+HEALTH="http://127.0.0.1:8093/health"
+
+mkdir -p "$HOME/.cache"
+
+# only one watcher, ever
+exec 9>"$LOCK"
+flock -n 9 || exit 0
+
+cap_log() {
+  [ -f "$LOG" ] || return 0
+  size=$(stat -c %s "$LOG" 2>/dev/null || echo 0)
+  if [ "$size" -gt 2000000 ]; then
+    tail -c 500000 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"
+  fi
+}
+
+while :; do
+  if ! curl -sf -m 1 "$HEALTH" >/dev/null; then
+    cap_log
+    "$HOME/.local/bin/subq-proxy" >> "$LOG" 2>&1
+    # if it exited instantly (e.g. port busy), don't hot-spin
+    sleep 2
+  fi
+  sleep 5
+done

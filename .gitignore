@@ -1,0 +1,16 @@
+# Secrets and runtime state
+subq-keys.txt
+subq-proxy-state.json
+*.state.json
+*.log
+
+# Node
+node_modules/
+npm-debug.log*
+pnpm-debug.log*
+
+# Editors / OS
+.DS_Store
+*.swp
+.idea/
+.vscode/

@@ -1,0 +1,448 @@
+#!/usr/bin/env node
+// Local SubQ OpenAI-compatible proxy with sticky drain-first key rotation,
+// instant transparent failover (402 credits / 401 invalid / 429 rate-limit / 5xx),
+// streaming SSE support, and SubQ parameter normalization.
+
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import crypto from "node:crypto";
+import { Readable } from "node:stream";
+
+const HOST = process.env.SUBQ_PROXY_HOST || "127.0.0.1";
+const PORT = Number(process.env.SUBQ_PROXY_PORT || 8093);
+const UPSTREAM = (process.env.SUBQ_UPSTREAM || "https://api.subq.ai").replace(/\/+$/, "");
+const CONFIG_DIR = path.join(os.homedir(), ".config");
+const KEYS_FILE = process.env.SUBQ_KEYS_FILE || path.join(CONFIG_DIR, "subq-keys.txt");
+const STATE_FILE = process.env.SUBQ_STATE_FILE || path.join(CONFIG_DIR, "subq-proxy-state.json");
+
+const HOP_BY_HOP = new Set([
+  "connection",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
+  "host",
+  "content-length",
+  "authorization",
+]);
+
+function keyId(key) {
+  return crypto.createHash("sha256").update(key).digest("hex").slice(0, 12);
+}
+
+function maskKey(key) {
+  if (key.length <= 12) return "***";
+  return `${key.slice(0, 10)}...${key.slice(-4)}`;
+}
+
+let keys = [];
+let keysMtimeMs = -1;
+let state = { activeIndex: 0, totalRequests: 0, totalFailovers: 0, keys: {} };
+
+function loadState() {
+  try {
+    const raw = fs.readFileSync(STATE_FILE, "utf8");
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object") {
+      state = {
+        activeIndex: Number.isInteger(parsed.activeIndex) ? parsed.activeIndex : 0,
+        totalRequests: Number(parsed.totalRequests || 0),
+        totalFailovers: Number(parsed.totalFailovers || 0),
+        keys: parsed.keys && typeof parsed.keys === "object" ? parsed.keys : {},
+      };
+    }
+  } catch {
+    // fresh state
+  }
+}
+
+function saveState() {
+  try {
+    const tmp = `${STATE_FILE}.tmp.${process.pid}`;
+    fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
+    fs.renameSync(tmp, STATE_FILE);
+  } catch (err) {
+    console.error(`[subq-proxy] failed to save state: ${err.message}`);
+  }
+}
+
+function reloadKeysIfChanged() {
+  let st;
+  try {
+    st = fs.statSync(KEYS_FILE);
+  } catch {
+    return;
+  }
+  if (st.mtimeMs === keysMtimeMs) return;
+  keysMtimeMs = st.mtimeMs;
+
+  const raw = fs.readFileSync(KEYS_FILE, "utf8");
+  const seen = new Set();
+  const next = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const k = line.trim();
+    if (!k || k.startsWith("#") || seen.has(k)) continue;
+    seen.add(k);
+    next.push(k);
+  }
+  keys = next;
+  if (state.activeIndex >= keys.length) state.activeIndex = 0;
+
+  // Ensure every loaded key has a metadata record
+  for (const k of keys) {
+    const id = keyId(k);
+    if (!state.keys[id]) {
+      state.keys[id] = {
+        mask: maskKey(k),
+        status: "ok", // ok | exhausted | invalid
+        cooldownUntil: 0,
+        requests: 0,
+        lastError: null,
+        updatedAt: null,
+      };
+    } else {
+      state.keys[id].mask = maskKey(k);
+    }
+  }
+}
+
+function getKeyMeta(key) {
+  const id = keyId(key);
+  if (!state.keys[id]) {
+    state.keys[id] = {
+      mask: maskKey(key),
+      status: "ok",
+      cooldownUntil: 0,
+      requests: 0,
+      lastError: null,
+      updatedAt: null,
+    };
+  }
+  return state.keys[id];
+}
+
+// Sticky drain-first selection: prefer activeIndex, then scan forward for any
+// non-exhausted, non-invalid, non-cooled-down key.
+function pickKeyIndex(triedIndices) {
+  const now = Date.now();
+  const n = keys.length;
+  if (n === 0) return -1;
+
+  for (let offset = 0; offset < n; offset++) {
+    const idx = (state.activeIndex + offset) % n;
+    if (triedIndices.has(idx)) continue;
+    const meta = getKeyMeta(keys[idx]);
+    if (meta.status !== "ok") continue;
+    if (meta.cooldownUntil && meta.cooldownUntil > now) continue;
+    return idx;
+  }
+
+  // If all remaining ok keys are in cooldown, pick the one whose cooldown expires soonest
+  let bestIdx = -1;
+  let bestUntil = Infinity;
+  for (let offset = 0; offset < n; offset++) {
+    const idx = (state.activeIndex + offset) % n;
+    if (triedIndices.has(idx)) continue;
+    const meta = getKeyMeta(keys[idx]);
+    if (meta.status !== "ok") continue;
+    if (meta.cooldownUntil < bestUntil) {
+      bestUntil = meta.cooldownUntil;
+      bestIdx = idx;
+    }
+  }
+  return bestIdx;
+}
+
+function advanceActiveIfSame(failedIdx) {
+  if (state.activeIndex !== failedIdx || keys.length === 0) return;
+  const now = Date.now();
+  for (let offset = 1; offset <= keys.length; offset++) {
+    const idx = (failedIdx + offset) % keys.length;
+    const meta = getKeyMeta(keys[idx]);
+    if (meta.status === "ok" && (!meta.cooldownUntil || meta.cooldownUntil <= now)) {
+      state.activeIndex = idx;
+      return;
+    }
+  }
+  state.activeIndex = (failedIdx + 1) % keys.length;
+}
+
+function classifyFailure(status, bodyText) {
+  let code = "";
+  let message = "";
+  try {
+    const parsed = JSON.parse(bodyText);
+    code = String(parsed?.error?.code || parsed?.detail?.error_type || "").toLowerCase();
+    message = String(parsed?.error?.message || parsed?.detail?.message || "").toLowerCase();
+  } catch {
+    message = bodyText.toLowerCase();
+  }
+
+  if (
+    status === 402 ||
+    code === "insufficient_credits" ||
+    code === "insufficient_quota" ||
+    message.includes("insufficient credits") ||
+    message.includes("out of credits")
+  ) {
+    return { kind: "exhausted", reason: `${status} ${code || "insufficient_credits"}` };
+  }
+
+  if (status === 401 || code === "invalid_api_key") {
+    return { kind: "invalid", reason: `${status} ${code || "invalid_api_key"}` };
+  }
+
+  if (status === 429) {
+    if (code === "model_rejected_request") {
+      return { kind: "busy", cooldownMs: 10_000, reason: "429 model_rejected_request" };
+    }
+    // SubQ per-minute limits reset at the start of each minute
+    const now = Date.now();
+    const nextMinute = Math.ceil(now / 60_000) * 60_000 + 500;
+    const cooldownMs = Math.max(5_000, nextMinute - now);
+    return { kind: "ratelimit", cooldownMs, reason: `429 ${code || "rate_limit_exceeded"}` };
+  }
+
+  if (status >= 500 && status <= 599) {
+    return { kind: "server", cooldownMs: 5_000, reason: `${status} upstream_error` };
+  }
+
+  return { kind: "passthrough" };
+}
+
+function normalizeRequestBody(urlPath, contentType, rawBuffer) {
+  if (!rawBuffer || rawBuffer.length === 0) return rawBuffer;
+  if (!contentType || !contentType.toLowerCase().includes("application/json")) return rawBuffer;
+  if (!urlPath.includes("/chat/completions") && !urlPath.includes("/responses")) return rawBuffer;
+
+  try {
+    const obj = JSON.parse(rawBuffer.toString("utf8"));
+    let mutated = false;
+    // SubQ Savant requires temperature === 1 (or omitted) and rejects reasoning_effort: "none"
+    if (obj && typeof obj === "object") {
+      if (obj.temperature !== undefined && obj.temperature !== 1) {
+        delete obj.temperature;
+        mutated = true;
+      }
+      if (obj.reasoning_effort === "none") {
+        delete obj.reasoning_effort;
+        mutated = true;
+      }
+    }
+    return mutated ? Buffer.from(JSON.stringify(obj), "utf8") : rawBuffer;
+  } catch {
+    return rawBuffer;
+  }
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("error", reject);
+  });
+}
+
+function statusPayload() {
+  reloadKeysIfChanged();
+  const now = Date.now();
+  let ok = 0;
+  let cooldown = 0;
+  let exhausted = 0;
+  let invalid = 0;
+  const list = keys.map((k, index) => {
+    const m = getKeyMeta(k);
+    const inCooldown = m.status === "ok" && m.cooldownUntil > now;
+    if (m.status === "exhausted") exhausted++;
+    else if (m.status === "invalid") invalid++;
+    else if (inCooldown) cooldown++;
+    else ok++;
+    return {
+      index,
+      active: index === state.activeIndex,
+      mask: m.mask,
+      status: inCooldown ? "cooldown" : m.status,
+      cooldownRemainingSec: inCooldown ? Math.ceil((m.cooldownUntil - now) / 1000) : 0,
+      requests: m.requests,
+      lastError: m.lastError,
+    };
+  });
+  return {
+    totalKeys: keys.length,
+    ok,
+    cooldown,
+    exhausted,
+    invalid,
+    activeIndex: state.activeIndex,
+    totalRequests: state.totalRequests,
+    totalFailovers: state.totalFailovers,
+    keys: list,
+  };
+}
+
+loadState();
+reloadKeysIfChanged();
+
+const server = http.createServer(async (req, res) => {
+  try {
+    reloadKeysIfChanged();
+    const urlPath = req.url || "/";
+
+    if (req.method === "GET" && (urlPath === "/health" || urlPath === "/status")) {
+      const payload = JSON.stringify(statusPayload(), null, 2);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(payload);
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/reset") {
+      for (const id of Object.keys(state.keys)) {
+        state.keys[id].status = "ok";
+        state.keys[id].cooldownUntil = 0;
+        state.keys[id].lastError = null;
+      }
+      state.activeIndex = 0;
+      saveState();
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ reset: true, ...statusPayload() }, null, 2));
+      return;
+    }
+
+    if (keys.length === 0) {
+      res.writeHead(503, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: `No API keys loaded from ${KEYS_FILE}` } }));
+      return;
+    }
+
+    const rawBody = req.method === "GET" || req.method === "HEAD" ? null : await readBody(req);
+    const body = normalizeRequestBody(urlPath, req.headers["content-type"], rawBody);
+
+    const baseHeaders = {};
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (v === undefined || HOP_BY_HOP.has(k.toLowerCase())) continue;
+      baseHeaders[k] = Array.isArray(v) ? v.join(", ") : v;
+    }
+
+    const controller = new AbortController();
+    req.on("close", () => {
+      if (!res.writableEnded) controller.abort();
+    });
+
+    const tried = new Set();
+    let serverErrorRetries = 0;
+    let lastStatus = 502;
+    let lastBody = JSON.stringify({ error: { message: "All SubQ API keys exhausted or unavailable" } });
+    let lastContentType = "application/json";
+
+    state.totalRequests++;
+
+    while (tried.size < keys.length) {
+      const idx = pickKeyIndex(tried);
+      if (idx === -1) break;
+      tried.add(idx);
+
+      const apiKey = keys[idx];
+      const meta = getKeyMeta(apiKey);
+      meta.requests++;
+
+      let upstreamResp;
+      try {
+        upstreamResp = await fetch(`${UPSTREAM}${urlPath}`, {
+          method: req.method,
+          headers: { ...baseHeaders, authorization: `Bearer ${apiKey}` },
+          body: body && body.length > 0 ? body : undefined,
+          signal: controller.signal,
+        });
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        meta.cooldownUntil = Date.now() + 5_000;
+        meta.lastError = `network: ${err.message}`;
+        meta.updatedAt = new Date().toISOString();
+        serverErrorRetries++;
+        if (serverErrorRetries >= 2) {
+          res.writeHead(502, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { message: `Upstream fetch error: ${err.message}` } }));
+          return;
+        }
+        state.totalFailovers++;
+        continue;
+      }
+
+      // Fast path: 2xx or 3xx -> stream immediately with zero buffering
+      if (upstreamResp.status >= 200 && upstreamResp.status < 400) {
+        const outHeaders = {};
+        upstreamResp.headers.forEach((v, k) => {
+          const lk = k.toLowerCase();
+          if (lk === "transfer-encoding" || lk === "connection" || lk === "content-encoding") return;
+          outHeaders[k] = v;
+        });
+        res.writeHead(upstreamResp.status, outHeaders);
+        if (upstreamResp.body) {
+          Readable.fromWeb(upstreamResp.body).pipe(res);
+        } else {
+          res.end();
+        }
+        return;
+      }
+
+      // Error status -> read small error body and decide whether to rotate & retry
+      const errText = await upstreamResp.text();
+      lastStatus = upstreamResp.status;
+      lastBody = errText;
+      lastContentType = upstreamResp.headers.get("content-type") || "application/json";
+
+      const action = classifyFailure(upstreamResp.status, errText);
+      if (action.kind === "passthrough") {
+        res.writeHead(lastStatus, { "content-type": lastContentType });
+        res.end(lastBody);
+        return;
+      }
+
+      meta.lastError = action.reason;
+      meta.updatedAt = new Date().toISOString();
+
+      if (action.kind === "exhausted" || action.kind === "invalid") {
+        meta.status = action.kind;
+        advanceActiveIfSame(idx);
+        state.totalFailovers++;
+        saveState();
+        console.error(`[subq-proxy] key #${idx} (${meta.mask}) marked ${action.kind} (${action.reason}); rotating to #${state.activeIndex}`);
+        continue;
+      }
+
+      if (action.kind === "ratelimit" || action.kind === "busy") {
+        meta.cooldownUntil = Date.now() + action.cooldownMs;
+        advanceActiveIfSame(idx);
+        state.totalFailovers++;
+        console.error(`[subq-proxy] key #${idx} (${meta.mask}) ${action.reason}; cooldown ${Math.round(action.cooldownMs / 1000)}s, trying next key`);
+        continue;
+      }
+
+      if (action.kind === "server") {
+        meta.cooldownUntil = Date.now() + action.cooldownMs;
+        serverErrorRetries++;
+        if (serverErrorRetries >= 2) break;
+        state.totalFailovers++;
+        continue;
+      }
+    }
+
+    res.writeHead(lastStatus, { "content-type": lastContentType });
+    res.end(lastBody);
+  } catch (err) {
+    if (!res.headersSent) {
+      res.writeHead(500, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: err.message } }));
+    }
+  }
+});
+
+server.listen(PORT, HOST, () => {
+  console.error(`[subq-proxy] listening on http://${HOST}:${PORT} (${keys.length} keys loaded, active #${state.activeIndex})`);
+});

@@ -1,0 +1,13 @@
+[Unit]
+Description=SubQ API key rotation proxy (with keep-alive watcher)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/subq-proxy-watch
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
