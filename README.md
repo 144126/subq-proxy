@@ -10,7 +10,7 @@ Point any OpenAI-compatible client at `http://127.0.0.1:8093/v1` and it gets:
 - **SubQ parameter normalization** – drops `temperature` when it is not `1` and drops `reasoning_effort: "none"`, both of which SubQ Savant rejects.
 - **Pool status** at `GET /status` (and `GET /health`) as JSON, plus `POST /reset` to clear cooldowns and exhausted/invalid marks.
 
-Keys never leave your machine: the proxy runs locally, reads your keys file, and forwards requests to SubQ with the right `Authorization` header. Clients only ever see the proxy.
+Clients only ever see the proxy, never your keys. Run it locally (below), or [on Cloudflare](#run-it-on-cloudflare) to reach it from a phone or anywhere else.
 
 ## Requirements
 
@@ -32,9 +32,9 @@ Create your keys file, one key per line (blank lines and `#` comments are ignore
 mkdir -p ~/.config
 cat > ~/.config/subq-keys.txt <<'KEYS'
 # primary
-sk-subq-...
+sk-proj-...
 # backup
-sk-subq-...
+sk-proj-...
 KEYS
 chmod 600 ~/.config/subq-keys.txt
 ```
@@ -64,6 +64,21 @@ All via environment variables:
 - `GET /health`, `GET /status` – pool JSON: per-key mask/status/cooldown/requests, active index, totals.
 - `POST /reset` – clear all cooldowns and exhausted/invalid marks, reset active key to `#0`.
 - Everything else – proxied to the upstream, e.g. `POST /v1/chat/completions`.
+
+## Run it on Cloudflare
+
+`worker/` is the same idea as a Cloudflare Worker: one `https://…/v1` address, locked with your own token, with your SubQ keys kept as a Worker secret. A key that runs out is remembered in KV and tried again after 6 hours. Everything else stays in memory, so a normal request adds no storage calls.
+
+```sh
+cd worker
+cp wrangler.example.jsonc wrangler.jsonc            # then fill in your account id, KV id and domain
+wrangler kv namespace create subq-state             # gives you the KV id
+wrangler deploy
+wrangler secret put KEYS < ~/.config/subq-keys.txt
+openssl rand -hex 24 | tee ~/.config/subq-worker.key | wrangler secret put TOKEN
+```
+
+Clients then use `https://your.domain/v1` with the token as their API key. `GET /status` shows how many keys are healthy.
 
 ## Pointing pi at it
 

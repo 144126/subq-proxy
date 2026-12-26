@@ -1,0 +1,10 @@
+{
+	"name": "subq",
+	"account_id": "YOUR_ACCOUNT_ID",
+	"main": "index.js",
+	"compatibility_date": "2026-11-28",
+	"compatibility_flags": ["enable_request_signal"],
+	"workers_dev": false,
+	"kv_namespaces": [{ "binding": "STATE", "id": "YOUR_KV_ID" }],
+	"routes": [{ "pattern": "subq.example.com", "custom_domain": true }]
+}
